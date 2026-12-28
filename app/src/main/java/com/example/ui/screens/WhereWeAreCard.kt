@@ -51,7 +51,8 @@ fun WhereWeAreCard(
     greek: Boolean,
     onOpenChart: () -> Unit,
     onOpenProModal: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    drawdownFromHighPercent: Double? = null
 ) {
     val palette = LocalAppColors.current
     val tapeLive = derivatives != null &&
@@ -72,7 +73,8 @@ fun WhereWeAreCard(
         multiple2020 = reading?.multiple2020,
         fundingRate = if (tapeLive) agg?.fundingRate else null,
         openInterestUsd = if (tapeLive) agg?.openInterestUsd else null,
-        liquidationUsd = liq
+        liquidationUsd = liq,
+        drawdownFromHighPercent = drawdownFromHighPercent
     )
     val rim = remember {
         Brush.linearGradient(listOf(NeonAmber, QuantumCyan, Color(0xFF7C5CFF), NeonAmber))
@@ -136,6 +138,11 @@ fun WhereWeAreCard(
             } else {
                 "the halving-day price"
             },
+            fontSize = 13.sp,
+            color = palette.textSecondary
+        )
+        Text(
+            text = (if (greek) "Από το υψηλό κύκλου: " else "From the cycle high: ") + view.fromHigh,
             fontSize = 13.sp,
             color = palette.textSecondary
         )

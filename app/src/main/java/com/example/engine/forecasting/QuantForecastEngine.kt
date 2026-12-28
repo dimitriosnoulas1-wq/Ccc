@@ -53,7 +53,6 @@ object QuantForecastEngine {
         }
         var avgGain = gains / period
         var avgLoss = losses / period
-        if (avgLoss == 0.0) return 100.0
 
         for (i in (period + 1) until prices.size) {
             val diff = prices[i] - prices[i - 1]
@@ -65,7 +64,7 @@ object QuantForecastEngine {
                 avgLoss = (avgLoss * (period - 1) + abs(diff)) / period
             }
         }
-        if (avgLoss == 0.0) return 100.0
+        if (avgLoss == 0.0) return if (avgGain == 0.0) 50.0 else 100.0
         val rs = avgGain / avgLoss
         return 100.0 - (100.0 / (1.0 + rs))
     }
@@ -107,9 +106,10 @@ object QuantForecastEngine {
         highs: List<Double>,
         lows: List<Double>,
         fundingRate: Double? = null,
-        etfInflowsUsd: Double? = null
+        etfInflowsUsd: Double? = null,
+        config: QuantForecastConfig = QuantForecastConfig.DEFAULT
     ): ForecastCardModel {
-        if (currentPrice <= 0.0 || historicalPrices.size < 30) {
+        if (currentPrice <= 0.0 || historicalPrices.size < config.minCloses) {
             return ForecastCardModel(
                 asset = symbol.uppercase(),
                 currentPrice = currentPrice,
@@ -119,9 +119,9 @@ object QuantForecastEngine {
                 keySupport = 0.0,
                 keyResistance = 0.0,
                 invalidationLevel = 0.0,
-                simpleExplanation = "Need 30 live daily closes from the exchange. No invented support, resistance, or probabilities.",
+                simpleExplanation = "Need ${config.minCloses} live daily closes from the exchange. No invented support, resistance, or probabilities.",
                 technicalEvidences = listOf(
-                    "Daily tape has ${historicalPrices.size} closes (need 30+)",
+                    "Daily tape has ${historicalPrices.size} closes (need ${config.minCloses}+)",
                     "Waiting for exchange daily OHLC"
                 ),
                 riskWarning = "No reading until the daily tape arrives. This is not a trade call.",
@@ -133,59 +133,61 @@ object QuantForecastEngine {
             )
         }
 
-        val rsi14 = calculateRsi(historicalPrices, 14)
-        val ema20 = calculateEma(historicalPrices, min(20, historicalPrices.size))
-        val ema50 = calculateEma(historicalPrices, min(50, historicalPrices.size))
+        val rsi14 = calculateRsi(historicalPrices, config.rsiPeriod)
+        val ema20 = calculateEma(historicalPrices, min(config.emaFast, historicalPrices.size))
+        val ema50 = calculateEma(historicalPrices, min(config.emaSlow, historicalPrices.size))
         val alignedOhlc = highs.size == historicalPrices.size &&
             lows.size == historicalPrices.size &&
             highs.all { it > 0.0 } &&
             lows.all { it > 0.0 }
-        val atr = if (alignedOhlc) calculateAtr(highs, lows, historicalPrices, 14) else 0.0
+        val atr = if (alignedOhlc) calculateAtr(highs, lows, historicalPrices, config.atrPeriod) else 0.0
 
         var trendScore = 0
         val trendBull = currentPrice > ema20 && ema20 > ema50
         val trendBear = currentPrice < ema20 && ema20 < ema50
-        if (trendBull) trendScore += 40 else if (trendBear) trendScore -= 40
+        if (trendBull) trendScore += config.trendPoints else if (trendBear) trendScore -= config.trendPoints
 
         var momScore = 0
-        if (rsi14 in 45.0..65.0) momScore += 25
-        else if (rsi14 > 75.0) momScore -= 15
-        else if (rsi14 < 30.0) momScore += 10
-        else if (rsi14 < 45.0) momScore -= 20
+        if (rsi14 in config.rsiBalanced) momScore += config.rsiBalancedPoints
+        else if (rsi14 > config.rsiOverbought) momScore += config.rsiOverboughtPoints
+        else if (rsi14 < config.rsiOversold) momScore += config.rsiOversoldPoints
+        else if (rsi14 < config.rsiBalanced.start) momScore += config.rsiWeakPoints
 
         var derivScore = 0
         if (fundingRate != null) {
-            if (fundingRate in 0.00001..0.00015) derivScore += 15
-            else if (fundingRate > 0.0003) derivScore -= 20
-            else if (fundingRate < -0.0001) derivScore += 10
+            if (fundingRate in config.fundingCalm) derivScore += config.fundingCalmPoints
+            else if (fundingRate > config.fundingCrowded) derivScore += config.fundingCrowdedPoints
+            else if (fundingRate < config.fundingNegative) derivScore += config.fundingNegativePoints
         }
 
         var macroScore = 0
         if (etfInflowsUsd != null) {
-            if (etfInflowsUsd > 50_000_000.0) macroScore += 20
-            else if (etfInflowsUsd < -50_000_000.0) macroScore -= 20
+            if (etfInflowsUsd > config.etfThresholdUsd) macroScore += config.etfPoints
+            else if (etfInflowsUsd < -config.etfThresholdUsd) macroScore -= config.etfPoints
         }
 
         val totalRaw = trendScore + momScore + derivScore + macroScore
         val compositeScore = max(-100, min(100, totalRaw))
 
+        val strong = config.strongScore
+        val directional = config.directionalScore
         val regime = when {
-            compositeScore >= 60 -> MarketRegime.STRONG_BULL
-            compositeScore in 25..59 -> MarketRegime.BULL
-            compositeScore in -24..24 -> MarketRegime.NEUTRAL
-            compositeScore in -59..-25 -> MarketRegime.BEAR
+            compositeScore >= strong -> MarketRegime.STRONG_BULL
+            compositeScore >= directional -> MarketRegime.BULL
+            compositeScore > -directional -> MarketRegime.NEUTRAL
+            compositeScore > -strong -> MarketRegime.BEAR
             else -> MarketRegime.STRONG_BEAR
         }
 
         val direction = when {
-            compositeScore >= 25 -> ForecastDirection.BULLISH
-            compositeScore <= -25 -> ForecastDirection.BEARISH
+            compositeScore >= directional -> ForecastDirection.BULLISH
+            compositeScore <= -directional -> ForecastDirection.BEARISH
             else -> ForecastDirection.NEUTRAL
         }
 
-        val lookbackCloses = historicalPrices.takeLast(20)
-        val lookbackHighs = if (alignedOhlc) highs.takeLast(20) else emptyList()
-        val lookbackLows = if (alignedOhlc) lows.takeLast(20) else emptyList()
+        val lookbackCloses = historicalPrices.takeLast(config.levelLookback)
+        val lookbackHighs = if (alignedOhlc) highs.takeLast(config.levelLookback) else emptyList()
+        val lookbackLows = if (alignedOhlc) lows.takeLast(config.levelLookback) else emptyList()
         val support = lookbackLows.filter { it > 0.0 }.minOrNull()
             ?: lookbackCloses.minOrNull()
             ?: 0.0
@@ -238,7 +240,7 @@ object QuantForecastEngine {
         }
 
         val riskWarning = if (hasLevels) {
-            "Support and resistance are the min/max of the last 20 daily prints. Not a trade setup."
+            "Support and resistance are the min/max of the last ${config.levelLookback} daily prints. Not a trade setup."
         } else {
             "No support or resistance until daily prints arrive."
         }

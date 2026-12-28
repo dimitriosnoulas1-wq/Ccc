@@ -60,7 +60,6 @@ fun CycleCommandPanel(
     )
 
     val regimeTitle = if (isGreek) regime.titleEl else regime.titleEn
-    val actionText = if (isGreek) regime.actionEl else regime.actionEn
     val summaryText = if (isGreek) commandState.keyStanceSummaryEl else commandState.keyStanceSummaryEn
 
     Column(
@@ -81,6 +80,9 @@ fun CycleCommandPanel(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -107,7 +109,7 @@ fun CycleCommandPanel(
                         color = palette.textPrimary
                     )
                     Text(
-                        text = if (isGreek) "Actionable One-Pager • Ενιαία Σύνθεση Αγοράς" else "Actionable One-Pager • Market Regime Synthesis",
+                        text = if (isGreek) "Εκπαιδευτική εικόνα καθεστώτος • όχι επενδυτική συμβουλή" else "Educational regime view • not investment advice",
                         fontSize = 10.sp,
                         color = palette.textMuted
                     )
@@ -132,7 +134,7 @@ fun CycleCommandPanel(
                             .background(regimeColor, CircleShape)
                     )
                     Text(
-                        text = "ZONE ${regime.zoneNumber}",
+                        text = if (commandState.hasRegimeReading) "ZONE ${regime.zoneNumber}" else "—",
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Black,
                         color = regimeColor
@@ -157,13 +159,15 @@ fun CycleCommandPanel(
             ) {
                 Column {
                     Text(
-                        text = if (isGreek) "ΠΡΟΤΕΙΝΟΜΕΝΗ ΣΤΑΣΗ (ACTION)" else "RECOMMENDED ACTION",
+                        text = if (isGreek) "ΕΝΔΕΙΞΗ ΣΗΜΕΡΑ" else "TODAY'S READING",
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         color = palette.textMuted
                     )
                     Text(
-                        text = actionText,
+                        text = if (commandState.hasRegimeReading) {
+                            regimeTitle.substringAfter(":").trim()
+                        } else if (isGreek) "Αναμονή ιστορικού" else "Waiting for history",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Black,
                         color = regimeColor
@@ -171,12 +175,13 @@ fun CycleCommandPanel(
                 }
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = if (isGreek) "Καθεστώς" else "Regime",
+                        text = if (isGreek) "Από το υψηλό" else "From high",
                         fontSize = 10.sp,
                         color = palette.textMuted
                     )
                     Text(
-                        text = regimeTitle.substringAfter(":").trim(),
+                        text = commandState.drawdownFromHighPercent
+                            ?.let { String.format(Locale.US, "%.1f%%", it) } ?: "—",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = palette.textPrimary,
@@ -200,7 +205,7 @@ fun CycleCommandPanel(
                     color = palette.textSecondary
                 )
                 Text(
-                    text = "${commandState.compositeCycleScore} / 100",
+                    text = if (commandState.hasRegimeReading) "${commandState.compositeCycleScore} / 100" else "—",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
@@ -220,9 +225,25 @@ fun CycleCommandPanel(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("Accumulate (0)", fontSize = 8.sp, color = palette.textMuted)
-                Text("Mid-Expansion (50)", fontSize = 8.sp, color = palette.textMuted)
-                Text("Cycle Peak (100)", fontSize = 8.sp, color = palette.textMuted)
+                Text(if (isGreek) "Ψυχρό (0)" else "Cool (0)", fontSize = 8.sp, color = palette.textMuted)
+                Text(if (isGreek) "Μέσο (50)" else "Middle (50)", fontSize = 8.sp, color = palette.textMuted)
+                Text(if (isGreek) "Θερμό (100)" else "Hot (100)", fontSize = 8.sp, color = palette.textMuted)
+            }
+            if (commandState.hasRegimeReading) {
+                Text(
+                    text = String.format(
+                        Locale.US,
+                        "EMA20 $%,.0f · EMA50 $%,.0f · RSI %.0f · %s %.0f%%",
+                        commandState.emaFast,
+                        commandState.emaSlow,
+                        commandState.rsi14,
+                        if (isGreek) "Μεταβλ." else "Vol",
+                        commandState.realizedVolatilityPercent
+                    ),
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.textMuted
+                )
             }
         }
 
@@ -235,8 +256,8 @@ fun CycleCommandPanel(
                 PillarCard(
                     icon = Icons.Outlined.AutoGraph,
                     iconColor = NeonEmerald,
-                    title = if (isGreek) "1. Halving Phase" else "1. Halving Phase",
-                    mainValue = "Day ${commandState.halvingDaysElapsed} / 1460",
+                    title = if (isGreek) "1. Φάση Halving" else "1. Halving Phase",
+                    mainValue = "${if (isGreek) "Ημέρα" else "Day"} ${commandState.halvingDaysElapsed} / ${commandState.halvingCycleLength}",
                     subValue = commandState.rainbowBandName,
                     palette = palette,
                     modifier = Modifier.weight(1f)
@@ -251,8 +272,8 @@ fun CycleCommandPanel(
                     icon = Icons.Outlined.AccountBalance,
                     iconColor = QuantumCyan,
                     title = if (isGreek) "2. Ρευστότητα" else "2. Global Liquidity",
-                    mainValue = "ETF 5D: $etfText",
-                    subValue = "Stables: $stText",
+                    mainValue = "ETF 5D: ${if (commandState.etfFlowIsLive) etfText else "—"}",
+                    subValue = "Stables: ${if (commandState.stablecoinTotalUsdBillion > 0.0) stText else "—"}",
                     palette = palette,
                     modifier = Modifier.weight(1f)
                 )
@@ -270,8 +291,12 @@ fun CycleCommandPanel(
                     icon = Icons.Outlined.LocalFireDepartment,
                     iconColor = if (isHeated) NeonAmber else NeonEmerald,
                     title = if (isGreek) "3. Μόχλευση / Heat" else "3. Derivatives Heat",
-                    mainValue = "Funding: $fundingText",
-                    subValue = if (isHeated) "High Squeeze Risk" else "Low Squeeze Risk",
+                    mainValue = "Funding: ${if (commandState.fundingIsLive) fundingText else "—"}",
+                    subValue = when {
+                        !commandState.fundingIsLive -> if (isGreek) "Εκτός σύνδεσης" else "Offline"
+                        isHeated -> if (isGreek) "Ζεστό funding" else "Hot funding"
+                        else -> if (isGreek) "Ήπιο funding" else "Calm funding"
+                    },
                     palette = palette,
                     modifier = Modifier.weight(1f)
                 )
@@ -280,8 +305,8 @@ fun CycleCommandPanel(
                     icon = Icons.Outlined.Psychology,
                     iconColor = NeonAmber,
                     title = if (isGreek) "4. Ψυχολογία" else "4. Sentiment & Alt",
-                    mainValue = "F&G: ${commandState.fearAndGreedIndex} (Greed)",
-                    subValue = "Alt Season: ${commandState.altcoinSeasonIndex}/100",
+                    mainValue = "F&G: ${fearGreedLabel(commandState.fearAndGreedIndex, isGreek)}",
+                    subValue = "Alt Season: ${commandState.altcoinSeasonIndex.takeIf { it >= 0 }?.let { "$it/100" } ?: "—"}",
                     palette = palette,
                     modifier = Modifier.weight(1f)
                 )
@@ -319,6 +344,18 @@ fun CycleCommandPanel(
             }
         }
     }
+}
+
+private fun fearGreedLabel(value: Int, greek: Boolean): String {
+    if (value < 0) return "—"
+    val word = when {
+        value < 25 -> if (greek) "Ακραίος φόβος" else "Extreme fear"
+        value < 45 -> if (greek) "Φόβος" else "Fear"
+        value <= 55 -> if (greek) "Ουδέτερο" else "Neutral"
+        value <= 75 -> if (greek) "Απληστία" else "Greed"
+        else -> if (greek) "Ακραία απληστία" else "Extreme greed"
+    }
+    return "$value ($word)"
 }
 
 @Composable

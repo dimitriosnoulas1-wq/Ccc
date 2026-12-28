@@ -58,6 +58,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
@@ -171,21 +172,50 @@ class CryptoViewModel @JvmOverloads constructor(
     val stablecoinLiquidityData: StateFlow<StablecoinLiquidityData> = liquidityRepository.liquidityData
 
     // Institutional Cycle Command Center Synthesizer
+    // Daily bars, Fear & Greed history and on-demand prices: the basis of the regime reading.
+    private val dayJournalRepo = com.example.data.journal.DayJournalRepository(application.applicationContext)
+    val dayJournal = dayJournalRepo.journal
+
+    private val _backtestReport = MutableStateFlow<com.example.engine.regime.BacktestReport?>(null)
+    val backtestReport: StateFlow<com.example.engine.regime.BacktestReport?> = _backtestReport.asStateFlow()
+
+    private val _journalLookupDay = MutableStateFlow<Long?>(null)
+    /** The calendar day whose price is being fetched, if any. */
+    val journalLookupDay: StateFlow<Long?> = _journalLookupDay.asStateFlow()
+
+    fun lookupJournalDay(epochDay: Long) {
+        if (_journalLookupDay.value != null) return
+        _journalLookupDay.value = epochDay
+        viewModelScope.launch {
+            try {
+                // Midday, so the nearest-day price the feed returns belongs to this date.
+                dayJournalRepo.priceAt(epochDay * 86_400_000L + 43_200_000L)
+            } finally {
+                _journalLookupDay.value = null
+            }
+        }
+    }
+
+    private val regimeInputs = combine(centralizedPriceState, dayJournal) { prices, journal -> prices to journal }
+
     val cycleCommandState: StateFlow<CycleCommandState> = combine(
-        centralizedPriceState,
+        regimeInputs,
         etfFlowData,
         stablecoinLiquidityData,
         futuresMarkFunding,
         futuresMacroSentiment
-    ) { priceState, etf, liq, funding, sentiment ->
+    ) { (priceState, journal), etf, liq, funding, sentiment ->
         CycleCommandEngine.computeCycleCommandState(
             btcPrice = priceState.btcSpotPrice,
             etfFlowData = etf,
             liquidityData = liq,
             futuresMarkFunding = funding,
-            fearGreedScore = sentiment.fearAndGreedValue
+            fearGreedScore = sentiment.fearAndGreedValue,
+            dailyBars = journal.bars,
+            fearGreedHistory = journal.fearGreed
         )
-    }.stateIn(
+    // Years of daily bars are scanned on each price tick: keep that off the UI thread.
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = CycleCommandState()
@@ -259,9 +289,11 @@ class CryptoViewModel @JvmOverloads constructor(
             dominanceBtc = sent.btcDominance ?: 0.0,
             fearGreedIndex = sent.fearAndGreedValue ?: 0,
             fearGreedSentiment = sent.fearAndGreedClassification ?: "—",
-            buyWindowOpen = cmd.regime == com.example.data.model.MarketRegime.ACCUMULATION ||
-                cmd.regime == com.example.data.model.MarketRegime.CYCLE_EXPANSION,
-            sellWindowOpen = cmd.regime == com.example.data.model.MarketRegime.CYCLE_PEAK_EXIT,
+            buyWindowOpen = cmd.hasRegimeReading && (
+                cmd.regime == com.example.data.model.MarketRegime.ACCUMULATION ||
+                    cmd.regime == com.example.data.model.MarketRegime.CYCLE_EXPANSION
+                ),
+            sellWindowOpen = cmd.hasRegimeReading && cmd.regime == com.example.data.model.MarketRegime.CYCLE_PEAK_EXIT,
             matchingHistoricalDate = "Day ${cmd.halvingDaysElapsed} post-halving"
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), MacroCycleSignal())
@@ -353,6 +385,17 @@ class CryptoViewModel @JvmOverloads constructor(
             aiPrefs.edit().putInt(getTodayAiKey(), newCount).apply()
         }
 
+        // Earlier questions and answers, without the greeting, placeholders or errors.
+        val history = _aiMessages.value
+            .filterNot { it.isThinking || it.isError }
+            .map {
+                com.example.data.ai.AiTurn(
+                    fromUser = it.sender == com.example.data.model.AiMessageSender.USER,
+                    text = it.structured?.summary ?: it.text
+                )
+            }
+            .dropWhile { !it.fromUser }
+
         val userMessage = com.example.data.model.AiChatMessage(
             sender = com.example.data.model.AiMessageSender.USER,
             text = trimmed
@@ -371,10 +414,11 @@ class CryptoViewModel @JvmOverloads constructor(
             val snapshot = buildCurrentMarketSnapshot(trimmed, liveTokenData)
             val language = selectedLanguage.value
             try {
-                val aiResponseText = geminiAiService.analyzeMarketQuery(trimmed, snapshot, language)
+                val answer = geminiAiService.analyze(trimmed, snapshot, language, history)
                 val aiMessage = com.example.data.model.AiChatMessage(
                     sender = com.example.data.model.AiMessageSender.AI,
-                    text = aiResponseText
+                    text = answer.toPlainText(),
+                    structured = answer
                 )
                 // Remove thinking placeholder and append real response
                 _aiMessages.value = _aiMessages.value.filterNot { it.isThinking } + aiMessage
@@ -466,7 +510,30 @@ class CryptoViewModel @JvmOverloads constructor(
             solPrice = solPrice,
             sol24hChange = solChange,
             solTs = bus.solSpot.tsMillis,
-            cyclePhase = cycleCommandState.value.regime.titleEn,
+            cyclePhase = cycleCommandState.value.takeIf { it.hasRegimeReading }?.regime?.titleEn,
+            cycleScore = cycleCommandState.value.takeIf { it.hasRegimeReading }?.compositeCycleScore,
+            drawdownFromHighPct = cycleCommandState.value.drawdownFromHighPercent,
+            rsi14 = cycleCommandState.value.rsi14,
+            dailySource = dayJournal.value.bars.lastOrNull()?.source.orEmpty(),
+            dailyBarMs = dayJournal.value.bars.lastOrNull()?.sourceTimestampMs ?: 0L,
+            btcSource = if (bus.btcSpot.price > 0.0) bus.btcSpot.source else "",
+            ethSource = if (bus.ethSpot.price > 0.0) bus.ethSpot.source else "",
+            solSource = if (bus.solSpot.price > 0.0) bus.solSpot.source else "",
+            fearAndGreedUpdatedMs = macro.fearAndGreedUpdatedMs,
+            btcDominanceUpdatedMs = macro.btcDominanceUpdatedMs,
+            fundingUpdatedMs = markFunding?.takeIf { it.fromExchange && it.fundingRate != null }?.receivedTimeMs ?: 0L,
+            coinFigures = matchedCoins
+                .filter { it.priceUsd > 0.0 && it.symbol.uppercase() !in setOf("BTC", "ETH", "SOL") }
+                .take(8)
+                .map {
+                    com.example.data.ai.AiFigure(
+                        id = "coin_${it.symbol.lowercase()}",
+                        label = it.symbol.uppercase(),
+                        value = com.example.util.AppNumberFormatter.formatPrice(it.priceUsd),
+                        source = "app market list",
+                        timestamp = com.example.data.ai.IsoTime.utc(it.priceUpdatedAtMs)
+                    )
+                },
             cycleDay = daysSinceHalving,
             daysSinceHalving = daysSinceHalving,
             rainbowBand = cycleCommandState.value.rainbowBandName.takeIf { it.isNotBlank() && it != "—" },
@@ -592,6 +659,7 @@ class CryptoViewModel @JvmOverloads constructor(
             combine(cycleCommandState, centralizedPriceState) { cmd, prices -> cmd to prices }
                 .collect { (cmd, prices) ->
                     val price = if (prices.btcPerpPrice > 0.0) prices.btcPerpPrice else prices.btcSpotPrice
+                    if (!cmd.hasRegimeReading) return@collect
                     forwardAuditRepo.logCurrentLiveRegime(
                         currentPriceUsd = price,
                         regime = cmd.regime,
@@ -599,6 +667,24 @@ class CryptoViewModel @JvmOverloads constructor(
                         evidenceEl = cmd.keyStanceSummaryEl
                     )
                 }
+        }
+
+        viewModelScope.launch {
+            while (isActive) {
+                try {
+                    dayJournalRepo.refresh()
+                    val journal = dayJournal.value
+                    _backtestReport.value = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                        com.example.engine.regime.WalkForwardBacktester.run(journal.bars, journal.fearGreed)
+                    }
+                    forwardAuditRepo.verifyPending { dayJournalRepo.priceAt(it) }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("CryptoViewModel", "Day journal refresh failed", e)
+                }
+                delay(if (dayJournal.value.bars.isEmpty()) 60_000L else 6 * 3_600_000L)
+            }
         }
 
         viewModelScope.launch {

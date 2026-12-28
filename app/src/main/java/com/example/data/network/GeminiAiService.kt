@@ -1,6 +1,12 @@
 package com.example.data.network
 
 import android.util.Log
+import com.example.data.ai.AiAnswerParser
+import com.example.data.ai.AiFigure
+import com.example.data.ai.AiSource
+import com.example.data.ai.AiStructuredAnswer
+import com.example.data.ai.AiText
+import com.example.data.ai.AiTurn
 import com.example.data.model.AppLanguage
 import com.example.data.model.LiveMarketContextSnapshot
 import kotlinx.coroutines.Dispatchers
@@ -9,6 +15,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -16,21 +23,34 @@ import java.util.concurrent.TimeUnit
 class GeminiAiService(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        // The hub may try several models within 75 s; the phone waits a little longer.
+        .readTimeout(90, TimeUnit.SECONDS)
         .writeTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(100, TimeUnit.SECONDS)
         .build(),
     // null = the build's MarketHub URL; "" = no hub, answer locally (used by tests).
     private val hubBaseUrl: String? = null
 ) {
     companion object {
         private const val TAG = "GeminiAiService"
+        private const val MAX_TURNS = 6
     }
+
+    /** Lets the hub cache an identical question per phone. Random per run, tied to nothing. */
+    private val clientId = java.util.UUID.randomUUID().toString()
 
     suspend fun analyzeMarketQuery(
         prompt: String,
         snapshot: LiveMarketContextSnapshot,
         language: AppLanguage
-    ): String = withContext(Dispatchers.IO) {
+    ): String = analyze(prompt, snapshot, language).summary
+
+    suspend fun analyze(
+        prompt: String,
+        snapshot: LiveMarketContextSnapshot,
+        language: AppLanguage,
+        history: List<AiTurn> = emptyList()
+    ): AiStructuredAnswer = withContext(Dispatchers.IO) {
         val isGreeklishOrGreek = prompt.any { it in '\u0370'..'\u03ff' } ||
                 prompt.contains("pes", ignoreCase = true) ||
                 prompt.contains("meres", ignoreCase = true) ||
@@ -64,22 +84,91 @@ class GeminiAiService(
         }
 
         if (isGreetingOnly(prompt)) {
-            return@withContext presenceReply(effectiveLanguage)
+            return@withContext AiStructuredAnswer(summary = presenceReply(effectiveLanguage))
         }
 
         // The AI keys live only on the hub; the app never holds them.
         val hub = (hubBaseUrl ?: MarketHub.baseUrl).trim().trimEnd('/')
         if (hub.isNotBlank()) {
             try {
-                val responseText = callHub(hub, prompt, snapshot, targetLangName)
-                if (responseText.isNotBlank()) return@withContext responseText
+                callHub(hub, prompt, snapshot, targetLangName, effectiveLanguage, history)
+                    ?.let { return@withContext it }
             } catch (e: Exception) {
                 Log.w(TAG, "Hub AI call failed: ${e.message}")
             }
         }
 
-        // Conversational intelligence synthesizer fallback
-        generateRealtimeQuantitativeAnalysis(prompt, snapshot, effectiveLanguage)
+        offlineAnswer(prompt, snapshot, effectiveLanguage)
+    }
+
+    /** Template reply from the numbers on this phone, used when the hub or the model is unreachable. */
+    private fun offlineAnswer(
+        prompt: String,
+        snapshot: LiveMarketContextSnapshot,
+        language: AppLanguage
+    ): AiStructuredAnswer {
+        val greek = language == AppLanguage.GREEK
+        val summary = AiText.plain(generateRealtimeQuantitativeAnalysis(prompt, snapshot, language))
+        if (summary == presenceReply(language)) return AiStructuredAnswer(summary = summary, offline = true)
+        // Cite only the figures the template actually printed.
+        val used = figuresFor(snapshot, language).filter { summary.contains(it.value) }
+        return AiStructuredAnswer(
+            summary = summary,
+            figuresUsed = used,
+            sources = used.map { AiSource(it.source, it.timestamp) }.distinct(),
+            uncertainty = if (greek) {
+                "Ο αναλυτής AI δεν είναι διαθέσιμος. Αυτή είναι έτοιμη απάντηση από τα τελευταία δεδομένα του κινητού."
+            } else {
+                "The AI analyst is unavailable. This is a template reply from the last data on this phone."
+            },
+            disclaimer = if (greek) {
+                "Μόνο για εκπαιδευτική ενημέρωση. Δεν αποτελεί επενδυτική συμβουλή."
+            } else {
+                "Educational information only. Not investment advice."
+            },
+            offline = true
+        )
+    }
+
+    internal fun figuresFor(snapshot: LiveMarketContextSnapshot, language: AppLanguage): List<AiFigure> {
+        val f = com.example.util.AppNumberFormatter
+        val greek = language == AppLanguage.GREEK
+        val out = mutableListOf<AiFigure>()
+        fun add(id: String, label: String, value: String, source: String, ms: Long) {
+            out.add(AiFigure(id, label, value, source, com.example.data.ai.IsoTime.utc(ms)))
+        }
+        fun price(id: String, label: String, value: Double, source: String, ms: Long) {
+            // Without a named feed the price came from the app's cached list, whose time is unknown here.
+            if (value > 0.0) {
+                add(id, label, f.formatPrice(value, language = language), source.ifBlank { "app market list" }, if (source.isBlank()) 0L else ms)
+            }
+        }
+        price("btc_price", "BTC", snapshot.btcPrice, snapshot.btcSource, snapshot.btcTs)
+        price("eth_price", "ETH", snapshot.ethPrice, snapshot.ethSource, snapshot.ethTs)
+        price("sol_price", "SOL", snapshot.solPrice, snapshot.solSource, snapshot.solTs)
+        if (snapshot.fearAndGreedScore > 0) {
+            add("fear_greed", "Fear & Greed", "${snapshot.fearAndGreedScore} / 100", "alternative.me", snapshot.fearAndGreedUpdatedMs)
+        }
+        if (snapshot.btcDominancePct > 0.0) {
+            add("btc_dominance", if (greek) "Κυριαρχία BTC" else "BTC dominance",
+                f.formatPercent(snapshot.btcDominancePct, includeSign = false, decimals = 1, language = language),
+                "CoinGecko global", snapshot.btcDominanceUpdatedMs)
+        }
+        if (snapshot.fundingUpdatedMs > 0L) {
+            add("funding", "Funding (${snapshot.activeFuturesSymbol})",
+                f.formatPercent(snapshot.fundingRatePct, includeSign = true, decimals = 4, language = language),
+                "Binance Futures", snapshot.fundingUpdatedMs)
+        }
+        val computed = "computed from ${snapshot.dailySource}"
+        snapshot.cycleScore?.let {
+            add("cycle_score", if (greek) "Δείκτης κύκλου" else "Cycle score", "$it / 100", computed, snapshot.dailyBarMs)
+        }
+        snapshot.drawdownFromHighPct?.let {
+            add("drawdown", if (greek) "Από το υψηλό κύκλου" else "From cycle high",
+                String.format(Locale.US, "%.1f%%", it), computed, snapshot.dailyBarMs)
+        }
+        snapshot.rsi14?.let { add("rsi14", "RSI(14)", String.format(Locale.US, "%.0f", it), computed, snapshot.dailyBarMs) }
+        return out + snapshot.coinFigures
     }
 
     internal fun presenceReply(language: AppLanguage): String = when (language) {
@@ -135,11 +224,29 @@ class GeminiAiService(
         hub: String,
         prompt: String,
         snapshot: LiveMarketContextSnapshot,
-        targetLangName: String
-    ): String {
+        targetLangName: String,
+        language: AppLanguage,
+        history: List<AiTurn>
+    ): AiStructuredAnswer? {
+        val turns = lastTurns(history)
         val jsonBody = JSONObject().apply {
             put("system", buildAnalystSystemInstruction(snapshot, targetLangName))
             put("prompt", prompt.take(2_000))
+            put("lang", language.code)
+            put("client_id", clientId)
+            put("history", JSONArray().also { list ->
+                turns.forEach {
+                    list.put(JSONObject().put("role", if (it.fromUser) "user" else "assistant").put("text", it.text.take(2_000)))
+                }
+            })
+            put("figures", JSONArray().also { list ->
+                figuresFor(snapshot, language).forEach {
+                    list.put(
+                        JSONObject().put("id", it.id).put("label", it.label).put("value", it.value)
+                            .put("source", it.source).put("timestamp", it.timestamp ?: JSONObject.NULL)
+                    )
+                }
+            })
         }
         val request = Request.Builder()
             .url("$hub/v1/ai")
@@ -151,8 +258,15 @@ class GeminiAiService(
             if (!response.isSuccessful) {
                 throw RuntimeException("Hub AI error ${response.code}")
             }
-            JSONObject(bodyString).optString("text").trim()
+            AiAnswerParser.parse(bodyString)
         }
+    }
+
+    /** The last six questions and what came between and after them. */
+    internal fun lastTurns(history: List<AiTurn>): List<AiTurn> {
+        val questions = history.indices.filter { history[it].fromUser }
+        if (questions.isEmpty()) return emptyList()
+        return history.drop(questions.takeLast(MAX_TURNS).first())
     }
 
     private fun buildAnalystSystemInstruction(
@@ -196,7 +310,7 @@ class GeminiAiService(
             3. REAL-TIME DATA PRECISION: Always use the exact real-time prices and values from the Live Telemetry Context below. Never guess, invent, or approximate prices.
             4. TIME & GENERAL QUERIES: If the user asks for the time/date, use the live device timestamp provided. If the user asks general or non-crypto questions, answer clearly, intelligently, and conversationally without forcing crypto into the conversation.
             5. Multilingual & Natural: Default to $targetLangName. If the prompt is in Greek or Greeklish (e.g., "t timh exei to xrp twra", "ti wra einai", "poso kanei to sol"), ALWAYS reply in fluent, natural Greek (Ελληνικά). If the user asks in English, German, French, Spanish, etc., adapt immediately and reply fluently in that language!
-            6. Formatting: Use clean markdown with bold numbers and bullet points. Keep replies short unless the user asked for detail.
+            6. Formatting: Plain sentences only, no markdown. Keep replies short unless the user asked for detail. Keep an educational tone; this is not investment advice.
             7. REFUSE EXECUTION ORDERS & TARGETS: You must refuse buy/sell execution orders and must not invent price targets. Explain data on screen only. Never recommend a position, entry, exit, DCA, or a climax price.
             8. GREETINGS STAY EMPTY OF ANALYSIS: If the user only says hello / hi / γεια / test / "are you there", reply with ONE clean sentence such as "I'm here. What would you like to see?" or "Είμαι εδώ. Τι θα θέλατε να δούμε;". Do not dump prices, cycle lectures, or a menu of topics.
             9. MISSING NUMBERS: If a snapshot field is blank, N/A, or zero when a live feed is required, say that number is missing. Do not invent it.
@@ -208,7 +322,9 @@ class GeminiAiService(
             • Spot BTC: $btcPriceFormatted (${if (snapshot.btc24hChange >= 0) "+" else ""}${com.example.util.AppNumberFormatter.formatPercent(snapshot.btc24hChange, includeSign = false, decimals = 2, language = lang)} 24h, ts: ${snapshot.btcTs})
             • Spot ETH: $ethPriceFormatted (${if (snapshot.eth24hChange >= 0) "+" else ""}${com.example.util.AppNumberFormatter.formatPercent(snapshot.eth24hChange, includeSign = false, decimals = 2, language = lang)} 24h, ts: ${snapshot.ethTs})
             • Spot SOL: $solPriceFormatted (${if (snapshot.sol24hChange >= 0) "+" else ""}${com.example.util.AppNumberFormatter.formatPercent(snapshot.sol24hChange, includeSign = false, decimals = 2, language = lang)} 24h, ts: ${snapshot.solTs})
-            • Cycle Phase: ${snapshot.cyclePhase ?: "N/A"}
+            • Cycle Regime: ${snapshot.cyclePhase ?: "N/A"} (heat score ${snapshot.cycleScore ?: "N/A"} of 100)
+            • Drawdown from cycle high: ${snapshot.drawdownFromHighPct?.let { String.format(Locale.US, "%.1f%%", it) } ?: "N/A"}
+            • BTC RSI(14) daily: ${snapshot.rsi14?.let { String.format(Locale.US, "%.0f", it) } ?: "N/A"}
             • Cycle Day / Days Since Halving: Day ${snapshot.cycleDay} (${snapshot.daysSinceHalving} days since halving)
             • Rainbow Band: ${snapshot.rainbowBand ?: "N/A"}
             • 200W SMA Distance: ${snapshot.distance200w ?: "N/A"}
@@ -289,11 +405,11 @@ class GeminiAiService(
         if (isGreek) {
             if (!snapshot.targetedCoinInfo.isNullOrBlank()) {
                 return """
-                    **📊 Ζωντανά Στοιχεία Αγοράς**
+                    **📊 Στοιχεία Αγοράς**
                     
                     ${snapshot.targetedCoinInfo}
                     
-                    *Τα δεδομένα αντλούνται ζωντανά σε πραγματικό χρόνο.*
+                    Από τα τελευταία δεδομένα αυτού του κινητού.
                 """.trimIndent()
             }
 
@@ -302,7 +418,7 @@ class GeminiAiService(
                     **🕒 Ζωντανή Ώρα & Ημερομηνία Συσκευής**
                     
                     • **Τρέχουσα Ώρα / Timestamp:** `$timeString`
-                    • **Κατάσταση AI Agent:** 🟢 Ζωντανός σε πραγματικό χρόνο (Live Streaming Telemetry)
+                    • Ο αναλυτής AI δεν είναι συνδεδεμένος τώρα.
                     
                     Μπορείς να με ρωτήσεις οτιδήποτε για την ώρα, τιμές, δείκτες κύκλων ή ό,τι άλλο επιθυμείς!
                 """.trimIndent()
@@ -386,11 +502,11 @@ class GeminiAiService(
         // English & Default
         if (!snapshot.targetedCoinInfo.isNullOrBlank()) {
             return """
-                **📊 Live Market Telemetry**
+                **📊 Market Data**
                 
                 ${snapshot.targetedCoinInfo}
                 
-                *Data updated in real-time from active exchange price feeds.*
+                From the last data on this phone.
             """.trimIndent()
         }
 
@@ -399,7 +515,7 @@ class GeminiAiService(
                 **🕒 Live Device Timestamp & System Time**
                 
                 • **Current Local Time / Timestamp:** `$timeString`
-                • **AI Agent Status:** 🟢 Live streaming telemetry connected
+                • The AI analyst is not connected right now.
                 
                 Feel free to ask me for current time, token prices, cycle metrics, or any market question!
             """.trimIndent()

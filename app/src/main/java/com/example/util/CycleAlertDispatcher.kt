@@ -2,8 +2,8 @@ package com.example.util
 
 import android.content.Context
 import com.example.data.engine.CycleCommandEngine
+import com.example.data.journal.DayJournalRepository
 import com.example.data.model.BitcoinEtfFlowData
-import com.example.data.model.FuturesMarkFunding
 import com.example.data.model.MarketRegime
 import com.example.data.model.StablecoinLiquidityData
 import com.example.data.network.MarketDataClient
@@ -24,9 +24,10 @@ object CycleAlertDispatcher {
     private const val PI = "pi"
     private const val SMA = "sma200w"
     private const val FUNDING = "funding"
+    private const val ZONE_MODEL = "relative-v2"
     private const val FUNDING_MIN_GAP_MS = 6 * 60 * 60 * 1000L
 
-    fun run(context: Context) {
+    suspend fun run(context: Context) {
         val ctx = context.applicationContext
         val settings = AlertSettingsStore.load(ctx)
         val greek = CycleDayAlertPrefs.isGreek(ctx)
@@ -54,9 +55,12 @@ object CycleAlertDispatcher {
             CycleAlertRules.rainbowMessage(prev, cur, price, greek)
         }
 
-        val zone = if (ZONE in allowed && price > 0.0 && fundingRate != null) {
-            fetchFearGreed()?.let { fg -> zoneOf(price, fundingRate, fg) }
-        } else null
+        // The zone model changed: forget the old state once so the upgrade itself raises no alert.
+        if (AlertSettingsStore.lastRun(ctx, "zone_model") != ZONE_MODEL) {
+            AlertSettingsStore.setLastState(ctx, ZONE, null)
+            AlertSettingsStore.setLastRun(ctx, "zone_model", ZONE_MODEL)
+        }
+        val zone = if (ZONE in allowed && price > 0.0) zoneOf(ctx, price, fetchFearGreed()) else null
         step(ctx, ZONE, ZONE in allowed, zone?.name, price, day) { prev, cur ->
             val from = runCatching { MarketRegime.valueOf(prev) }.getOrNull()
             val to = MarketRegime.valueOf(cur)
@@ -141,28 +145,19 @@ object CycleAlertDispatcher {
     private fun rainbowBand(price: Double): String =
         RainbowModel.BANDS[RainbowModel.bandIndex(DateUtil.today(), price)].name
 
-    private fun zoneOf(price: Double, fundingRate: Double, fearGreed: Int): MarketRegime {
-        val now = System.currentTimeMillis()
-        val funding = FuturesMarkFunding(
-            symbol = "BTCUSDT",
-            markPrice = price,
-            indexPrice = null,
-            basis = null,
-            basisPercent = null,
-            fundingRate = fundingRate,
-            nextFundingTimeMs = null,
-            approxApr = null,
-            eventTimeMs = now,
-            receivedTimeMs = now,
-            fromExchange = true
-        )
-        return CycleCommandEngine.computeCycleCommandState(
+    /** Null when the daily history is not available: no reading, so no alert. */
+    private suspend fun zoneOf(ctx: Context, price: Double, fearGreed: Int?): MarketRegime? {
+        val journal = DayJournalRepository(ctx).apply { loadOrRefresh() }.journal.value
+        val state = CycleCommandEngine.computeCycleCommandState(
             btcPrice = price,
             etfFlowData = BitcoinEtfFlowData(),
             liquidityData = StablecoinLiquidityData(),
-            futuresMarkFunding = funding,
-            fearGreedScore = fearGreed
-        ).regime
+            futuresMarkFunding = null,
+            fearGreedScore = fearGreed,
+            dailyBars = journal.bars,
+            fearGreedHistory = journal.fearGreed
+        )
+        return state.regime.takeIf { state.hasRegimeReading }
     }
 
     /** Binance BTCUSDT mark price and last funding rate (as a fraction), or null if either is missing. */

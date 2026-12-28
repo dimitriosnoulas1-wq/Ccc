@@ -3,10 +3,16 @@ package com.example.data.repository
 import android.content.Context
 import com.example.data.model.AuditOutcomeStatus
 import com.example.data.model.ForwardSignalAuditEntry
+import com.example.data.model.HorizonOutcome
 import com.example.data.model.MarketRegime
+import com.example.engine.audit.ForwardAuditVerifier
+import com.example.engine.audit.PricePoint
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -20,6 +26,29 @@ class ForwardAuditTrailRepository(
     private val _auditLogs = MutableStateFlow(loadPersisted())
     val auditLogs: StateFlow<List<ForwardSignalAuditEntry>> = _auditLogs.asStateFlow()
 
+    private val verifying = Mutex()
+
+    /** Fills due +7d / +30d / +90d outcomes. Entries without a price stay tracking and are retried. */
+    suspend fun verifyPending(
+        nowMs: Long = System.currentTimeMillis(),
+        priceAt: suspend (targetMs: Long) -> PricePoint?
+    ) = verifying.withLock {
+        val verified = _auditLogs.value.mapNotNull { entry ->
+            val signalMs = signalTimeMs(entry)
+            if (!ForwardAuditVerifier.hasDueHorizon(entry, signalMs, nowMs)) return@mapNotNull null
+            val next = ForwardAuditVerifier.verify(entry, signalMs, nowMs, priceAt)
+            if (next == entry) null else entry.id to next
+        }.toMap()
+        if (verified.isEmpty()) return@withLock
+        // Merge by id so a signal logged while prices were loading is not lost.
+        _auditLogs.update { list -> list.map { verified[it.id] ?: it } }
+        persist(_auditLogs.value)
+    }
+
+    /** New ids carry the exact signal time; older records fall back to their stored local date. */
+    private fun signalTimeMs(entry: ForwardSignalAuditEntry): Long =
+        entry.id.removePrefix("sig-").toLongOrNull() ?: parseIso(entry.dateIso)
+
     fun logCurrentLiveRegime(
         currentPriceUsd: Double,
         regime: MarketRegime,
@@ -27,20 +56,13 @@ class ForwardAuditTrailRepository(
         evidenceEl: String
     ) {
         if (currentPriceUsd <= 0.0) return
-        val currentList = _auditLogs.value.toMutableList()
+        val currentList = _auditLogs.value
         val latest = currentList.firstOrNull()
-        if (latest != null && latest.regime == regime) {
-            val updated = currentList.mapIndexed { index, entry ->
-                if (index != 0 || entry.verificationOutcomePriceUsd != null) return@mapIndexed entry
-                val days = ((System.currentTimeMillis() - parseIso(entry.dateIso)) / 86_400_000L).toInt().coerceAtLeast(0)
-                val perf = if (entry.btcPriceAtSignalUsd > 0.0) {
-                    ((currentPriceUsd - entry.btcPriceAtSignalUsd) / entry.btcPriceAtSignalUsd) * 100.0
-                } else null
-                entry.copy(daysElapsedSinceSignal = days, performancePercent = perf)
-            }
-            _auditLogs.value = updated
-            persist(updated)
-            return
+        val nowMs = System.currentTimeMillis()
+        // One record per change of regime, and at most one per UTC day so a boundary cannot flap.
+        if (latest != null) {
+            val sameDay = Math.floorDiv(signalTimeMs(latest), 86_400_000L) == Math.floorDiv(nowMs, 86_400_000L)
+            if (latest.regime == regime || sameDay) return
         }
         val now = Date()
         val iso = ISO.format(now)
@@ -60,7 +82,7 @@ class ForwardAuditTrailRepository(
             keyEvidenceEl = evidenceEl,
             daysElapsedSinceSignal = 0
         )
-        val next = (listOf(newEntry) + currentList).take(20)
+        val next = (listOf(newEntry) + currentList).take(MAX_ENTRIES)
         _auditLogs.value = next
         persist(next)
     }
@@ -81,12 +103,14 @@ class ForwardAuditTrailRepository(
                             regime = MarketRegime.valueOf(o.getString("regime")),
                             btcPriceAtSignalUsd = o.getDouble("btcPriceAtSignalUsd"),
                             verificationOutcomePriceUsd = if (o.has("verificationOutcomePriceUsd") && !o.isNull("verificationOutcomePriceUsd")) o.getDouble("verificationOutcomePriceUsd") else null,
-                            performancePercent = if (o.has("performancePercent") && !o.isNull("performancePercent")) o.getDouble("performancePercent") else null,
+                            // Old builds stored a live move here before any outcome existed; only verified values are kept.
+                            performancePercent = if (o.has("verificationOutcomePriceUsd") && !o.isNull("verificationOutcomePriceUsd") && o.has("performancePercent")) o.getDouble("performancePercent") else null,
                             isVerified = o.optBoolean("isVerified", false),
                             outcomeStatus = AuditOutcomeStatus.valueOf(o.optString("outcomeStatus", AuditOutcomeStatus.ACTIVE_TRACKING.name)),
                             keyEvidenceEn = o.optString("keyEvidenceEn"),
                             keyEvidenceEl = o.optString("keyEvidenceEl"),
-                            daysElapsedSinceSignal = o.optInt("daysElapsedSinceSignal")
+                            daysElapsedSinceSignal = o.optInt("daysElapsedSinceSignal"),
+                            horizons = readHorizons(o.optJSONArray("horizons"))
                         )
                     )
                 }
@@ -112,16 +136,40 @@ class ForwardAuditTrailRepository(
                     put("keyEvidenceEn", entry.keyEvidenceEn)
                     put("keyEvidenceEl", entry.keyEvidenceEl)
                     put("daysElapsedSinceSignal", entry.daysElapsedSinceSignal)
+                    put("horizons", JSONArray().also { list ->
+                        entry.horizons.forEach { h ->
+                            list.put(
+                                JSONObject()
+                                    .put("days", h.days)
+                                    .put("priceUsd", h.priceUsd)
+                                    .put("returnPercent", h.returnPercent)
+                                    .put("source", h.source)
+                                    .put("priceTimestampMs", h.priceTimestampMs)
+                            )
+                        }
+                    })
                 }
             )
         }
         prefs.edit().putString(KEY, arr.toString()).apply()
     }
 
+    private fun readHorizons(array: JSONArray?): List<HorizonOutcome> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { i ->
+            val h = array.optJSONObject(i) ?: return@mapNotNull null
+            val price = h.optDouble("priceUsd", 0.0)
+            val ret = h.optDouble("returnPercent", Double.NaN)
+            if (price <= 0.0 || ret.isNaN()) return@mapNotNull null
+            HorizonOutcome(h.optInt("days"), price, ret, h.optString("source"), h.optLong("priceTimestampMs"))
+        }
+    }
+
     private fun parseIso(value: String): Long = runCatching { ISO.parse(value)?.time }.getOrNull() ?: 0L
 
     companion object {
         private const val KEY = "audit_logs"
+        private const val MAX_ENTRIES = 400
         private val ISO = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US)
         private val DISPLAY = SimpleDateFormat("dd MMM yyyy HH:mm", Locale.US)
     }
