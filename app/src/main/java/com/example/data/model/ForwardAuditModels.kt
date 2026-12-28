@@ -13,7 +13,17 @@ data class ForwardSignalAuditEntry(
     val outcomeStatus: AuditOutcomeStatus = AuditOutcomeStatus.VALIDATED,
     val keyEvidenceEn: String,
     val keyEvidenceEl: String,
-    val daysElapsedSinceSignal: Int = 0
+    val daysElapsedSinceSignal: Int = 0,
+    /** Verified +7d / +30d / +90d prices. Empty on records saved before this field existed. */
+    val horizons: List<HorizonOutcome> = emptyList()
+)
+
+data class HorizonOutcome(
+    val days: Int,
+    val priceUsd: Double,
+    val returnPercent: Double,
+    val source: String,
+    val priceTimestampMs: Long
 )
 
 enum class AuditOutcomeStatus(

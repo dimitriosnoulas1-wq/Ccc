@@ -129,6 +129,10 @@ fun MacroScreen(
     cycleCommandState: CycleCommandState = CycleCommandState(),
     stablecoinLiquidityData: StablecoinLiquidityData = StablecoinLiquidityData(),
     forwardAuditLogs: List<ForwardSignalAuditEntry> = emptyList(),
+    dayJournal: com.example.data.journal.DayJournal = com.example.data.journal.DayJournal(),
+    backtestReport: com.example.engine.regime.BacktestReport? = null,
+    journalLookupDay: Long? = null,
+    onLookUpJournalDay: (Long) -> Unit = {},
     liveMovingAverages: com.example.data.model.LiveMovingAverages = com.example.data.model.LiveMovingAverages(),
     globalRiskSnapshot: com.example.data.model.GlobalRiskSnapshot = com.example.data.model.GlobalRiskSnapshot(),
     fearAndGreedScore: Int = 0,
@@ -374,6 +378,17 @@ fun MacroScreen(
         item {
             ForwardAuditTrailCard(
                 auditLogs = forwardAuditLogs,
+                isGreek = isGreek
+            )
+        }
+
+        // Day-by-day journal with attribution, and the walk-forward backtest of the zones.
+        item {
+            com.example.ui.components.DayJournalCard(
+                journal = dayJournal,
+                backtest = backtestReport,
+                lookingUpDay = journalLookupDay,
+                onLookUpDay = onLookUpJournalDay,
                 isGreek = isGreek
             )
         }
@@ -639,14 +654,14 @@ private fun MacroActionableStrategyCards(
                 color = palette.primary
             )
             Text(
-                text = if (isGreek) "Φάση: ${cycle.regime.titleEl}" else "Phase: ${cycle.regime.titleEn}",
+                text = if (!cycle.hasRegimeReading) "—" else if (isGreek) "Φάση: ${cycle.regime.titleEl}" else "Phase: ${cycle.regime.titleEn}",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = GainGreen
             )
         }
 
-        // Card 1: 🟢 BASE CASE: Accumulation Zone
+        // Card 1: the current reading, from the same engine as the command panel
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -673,7 +688,7 @@ private fun MacroActionableStrategyCards(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = if (isGreek) "ΒΑΣΙΚΟ ΣΕΝΑΡΙΟ: Ζώνη Συσσώρευσης" else "BASE CASE: Accumulation Zone",
+                            text = if (isGreek) "ΤΩΡΙΝΗ ΕΝΔΕΙΞΗ" else "CURRENT READING",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             color = TachyonMint
@@ -685,7 +700,7 @@ private fun MacroActionableStrategyCards(
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
                         ) {
                             Text(
-                                text = if (isGreek) "ΧΑΜΗΛΟ ΡΙΣΚΟ" else "LOW RISK",
+                                text = if (isGreek) "ΙΣΤΟΡΙΚΟ" else "HISTORY",
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = TachyonMint
@@ -694,10 +709,7 @@ private fun MacroActionableStrategyCards(
                     }
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = if (isGreek)
-                            "Το μοντέλο Rainbow και ο 200W MA καταδεικνύουν ιστορική δομική στήριξη. Ιστορικά δεδομένα υποδεικνύουν σταθερή συσσώρευση σε BTC, ETH και κορυφαία L1s."
-                        else
-                            "Rainbow valuation model and 200W MA confirm structural baseline. Historical data reflects steady accumulation behavior across BTC, ETH & Top L1s.",
+                        text = if (isGreek) cycle.keyStanceSummaryEl else cycle.keyStanceSummaryEn,
                         fontSize = 11.5.sp,
                         lineHeight = 16.sp,
                         color = palette.textSecondary
@@ -1018,7 +1030,7 @@ fun WeeklyMacroBriefingCard(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = if (isGreek) cycle.regime.titleEl else cycle.regime.titleEn,
+                                text = if (!cycle.hasRegimeReading) "—" else if (isGreek) cycle.regime.titleEl else cycle.regime.titleEn,
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = GainGreen

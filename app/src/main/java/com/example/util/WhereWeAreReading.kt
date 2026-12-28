@@ -8,8 +8,14 @@ import kotlin.math.abs
  * The live multiple uses today's price over the 20 Apr 2024 halving close.
  * Past multiples come from real same-day closes. No price target.
  */
-object WhereWeAreReading {
+/** Fixed historical facts used as reference points, with where they come from. Not thresholds. */
+object CycleReference {
+    /** BTC daily close on the 4th halving, 20 Apr 2024 (UTC). */
     const val HALVING_CLOSE_2024_USD = 64_907.99
+}
+
+object WhereWeAreReading {
+    const val HALVING_CLOSE_2024_USD = CycleReference.HALVING_CLOSE_2024_USD
 
     data class Tape(
         val fundingPct: String,
@@ -25,7 +31,8 @@ object WhereWeAreReading {
         val multiple2020: String,
         val tape: Tape,
         val familyEn: String,
-        val familyEl: String
+        val familyEl: String,
+        val fromHigh: String = "—"
     )
 
     fun liveMultiple(priceUsd: Double, priceIsLive: Boolean): Double? {
@@ -42,7 +49,8 @@ object WhereWeAreReading {
         multiple2020: Double?,
         fundingRate: Double?,
         openInterestUsd: Double?,
-        liquidationUsd: Double?
+        liquidationUsd: Double?,
+        drawdownFromHighPercent: Double? = null
     ): View {
         val tape = Tape(
             fundingPct = formatFunding(fundingRate),
@@ -58,7 +66,8 @@ object WhereWeAreReading {
             multiple2020 = CycleReadingText.formatMultiple(multiple2020),
             tape = tape,
             familyEn = if (hasTape) "Live" else "No data",
-            familyEl = if (hasTape) "Live" else "Χωρίς δεδομένα"
+            familyEl = if (hasTape) "Live" else "Χωρίς δεδομένα",
+            fromHigh = drawdownFromHighPercent?.let { String.format(Locale.US, "%.1f%%", it) } ?: "—"
         )
     }
 

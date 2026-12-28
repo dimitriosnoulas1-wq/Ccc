@@ -68,6 +68,7 @@ fun CycleHomePage(
     btcChange24h: Double? = null,
     btcPriceIsLive: Boolean = false,
     fearAndGreedScore: Int? = null,
+    drawdownFromHighPercent: Double? = null,
     etfFlowData: BitcoinEtfFlowData,
     stablecoinLiquidityData: StablecoinLiquidityData,
     dailyLogs: List<DailyCycleLogEntry>,
@@ -184,6 +185,7 @@ fun CycleHomePage(
                 derivatives = derivatives,
                 isProUnlocked = isProUnlocked,
                 greek = greek,
+                drawdownFromHighPercent = drawdownFromHighPercent,
                 onOpenChart = onOpenChart,
                 onOpenProModal = onOpenProModal
             )

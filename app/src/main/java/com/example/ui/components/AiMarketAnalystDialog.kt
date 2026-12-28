@@ -533,12 +533,11 @@ private fun ChatMessageItem(message: AiChatMessage) {
                         fontSize = 12.sp,
                         color = palette.textMuted
                     )
+                } else if (message.structured != null) {
+                    StructuredAnswerBody(message.structured, greek)
                 } else {
-                    val cleanedText = message.text
-                        .replace(Regex("^#{1,6}\\s*", setOf(RegexOption.MULTILINE)), "")
-                        .replace(Regex("\\*\\*"), "")
                     Text(
-                        text = cleanedText,
+                        text = if (isUser) message.text else com.example.data.ai.AiText.plain(message.text),
                         fontSize = 13.sp,
                         lineHeight = 18.sp,
                         color = if (message.isError) MarketRed else palette.textPrimary,
@@ -576,6 +575,51 @@ private fun ChatMessageItem(message: AiChatMessage) {
                         }
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun StructuredAnswerBody(answer: com.example.data.ai.AiStructuredAnswer, greek: Boolean) {
+    val palette = LocalAppColors.current
+
+    @Composable
+    fun heading(text: String) {
+        Text(text = text, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = CopperAccent)
+    }
+
+    @Composable
+    fun small(text: String) {
+        Text(text = text, fontSize = 11.sp, lineHeight = 15.sp, color = palette.textSecondary)
+    }
+
+    val noTime = if (greek) "χωρίς ώρα πηγής" else "time not reported"
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(text = answer.summary, fontSize = 13.sp, lineHeight = 18.sp, color = palette.textPrimary)
+        if (answer.figuresUsed.isNotEmpty()) {
+            heading(if (greek) "ΑΡΙΘΜΟΙ ΠΟΥ ΧΡΗΣΙΜΟΠΟΙΗΘΗΚΑΝ" else "FIGURES USED")
+            answer.figuresUsed.forEach {
+                Column {
+                    Text(
+                        text = "${it.label}: ${it.value}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                    Text(text = "${it.source} · ${it.timestamp ?: noTime}", fontSize = 10.sp, color = palette.textMuted)
+                }
+            }
+        }
+        if (answer.sources.isNotEmpty()) {
+            heading(if (greek) "ΠΗΓΕΣ ΚΑΙ ΩΡΕΣ" else "SOURCES AND TIMESTAMPS")
+            answer.sources.forEach { small("${it.source} · ${it.timestamp ?: noTime}") }
+        }
+        if (answer.uncertainty.isNotBlank()) {
+            heading(if (greek) "ΑΒΕΒΑΙΟΤΗΤΑ" else "UNCERTAINTY")
+            small(answer.uncertainty)
+        }
+        if (answer.disclaimer.isNotBlank()) {
+            Text(text = answer.disclaimer, fontSize = 10.sp, lineHeight = 14.sp, color = palette.textMuted)
         }
     }
 }

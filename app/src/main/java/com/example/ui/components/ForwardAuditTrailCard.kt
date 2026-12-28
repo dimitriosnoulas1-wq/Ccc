@@ -107,7 +107,7 @@ fun ForwardAuditTrailCard(
                         }
                     }
                     Text(
-                        text = if (isGreek) "Διαφανές Ζωντανό Αρχείο Σημάτων (Επαλήθευση σε Πραγματικό Χρόνο)" else "Transparent Live Forward Signal Log (Real-Time Verification)",
+                        text = if (isGreek) "Διαφανές Ζωντανό Αρχείο Σημάτων (επαλήθευση στις +7, +30, +90 ημέρες)" else "Transparent Live Forward Signal Log (checked at +7, +30, +90 days)",
                         fontSize = 10.sp,
                         color = palette.textMuted
                     )
@@ -144,7 +144,7 @@ fun ForwardAuditTrailCard(
                         color = NeonEmerald
                     )
                     Text(
-                        text = if (isGreek) "Σήματα Κύκλου" else "Major Signals",
+                        text = if (isGreek) "Καταγραφές" else "Records",
                         fontSize = 9.sp,
                         color = palette.textMuted
                     )
@@ -162,7 +162,7 @@ fun ForwardAuditTrailCard(
                         text = run {
                             val avg = auditLogs.mapNotNull { it.performancePercent }
                             if (avg.isEmpty()) "—"
-                            else String.format(java.util.Locale.US, "%+.1f%% Avg", avg.average())
+                            else String.format(java.util.Locale.US, "%+.1f%%", avg.average())
                         },
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
@@ -170,7 +170,7 @@ fun ForwardAuditTrailCard(
                         color = NeonCyan
                     )
                     Text(
-                        text = if (isGreek) "Μέση Απόδοση/Προστασία" else "Avg Gain/Protection",
+                        text = if (isGreek) "Μέση κίνηση τιμής" else "Average price move",
                         fontSize = 9.sp,
                         color = palette.textMuted
                     )
@@ -185,10 +185,11 @@ fun ForwardAuditTrailCard(
 
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
+                        // Only records whose 90-day outcome is in; pending ones are neither right nor wrong.
                         text = run {
-                            val verified = auditLogs.count { it.isVerified }
-                            if (auditLogs.isEmpty()) "—"
-                            else "${((verified.toDouble() / auditLogs.size) * 100).toInt()}%"
+                            val right = auditLogs.count { it.outcomeStatus == AuditOutcomeStatus.VALIDATED }
+                            val resolved = right + auditLogs.count { it.outcomeStatus == AuditOutcomeStatus.INVALIDATED }
+                            if (resolved == 0) "—" else "$right / $resolved"
                         },
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
@@ -196,7 +197,7 @@ fun ForwardAuditTrailCard(
                         color = NeonEmerald
                     )
                     Text(
-                        text = if (isGreek) "Ακρίβεια Risk Calls" else "Risk Accuracy",
+                        text = if (isGreek) "Επιβεβαιωμένα (90η)" else "Confirmed at 90d",
                         fontSize = 9.sp,
                         color = palette.textMuted
                     )
@@ -258,6 +259,11 @@ private fun AuditEntryItem(
     }
 
     val isPending = entry.outcomeStatus == AuditOutcomeStatus.ACTIVE_TRACKING
+    val outcomeColor = when (entry.outcomeStatus) {
+        AuditOutcomeStatus.ACTIVE_TRACKING -> QuantumCyan
+        AuditOutcomeStatus.VALIDATED -> NeonEmerald
+        AuditOutcomeStatus.INVALIDATED -> NeonAmber
+    }
 
     Box(
         modifier = Modifier
@@ -295,7 +301,7 @@ private fun AuditEntryItem(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .background(if (isPending) QuantumCyan.copy(alpha = 0.15f) else NeonEmerald.copy(alpha = 0.15f))
+                        .background(outcomeColor.copy(alpha = 0.15f))
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Row(
@@ -305,14 +311,14 @@ private fun AuditEntryItem(
                         Icon(
                             imageVector = if (isPending) Icons.Default.HourglassTop else Icons.Default.CheckCircle,
                             contentDescription = null,
-                            tint = if (isPending) QuantumCyan else NeonEmerald,
+                            tint = outcomeColor,
                             modifier = Modifier.size(10.dp)
                         )
                         Text(
                             text = if (isGreek) entry.outcomeStatus.titleEl else entry.outcomeStatus.titleEn,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (isPending) QuantumCyan else NeonEmerald
+                            color = outcomeColor
                         )
                     }
                 }
@@ -339,34 +345,41 @@ private fun AuditEntryItem(
                 )
             }
 
-            // Outcome / Result Row
-            if (entry.performancePercent != null && entry.verificationOutcomePriceUsd != null) {
+            // Verified outcomes: each horizon with its price, source and time, or still tracking.
+            com.example.engine.audit.ForwardAuditVerifier.HORIZONS_DAYS.forEach { days ->
+                val outcome = entry.horizons.firstOrNull { it.days == days }
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(palette.background.copy(alpha = 0.6f))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (isGreek) "Αποτέλεσμα Έπειτα:" else "Outcome Follow-Through:",
+                        text = "+${days}${if (isGreek) "η" else "d"}",
                         fontSize = 10.sp,
                         color = palette.textMuted
                     )
-                    Text(
-                        text = String.format(
-                            Locale.US,
-                            "$%,.0f  (+%.2f%% Gain/Prot)",
-                            entry.verificationOutcomePriceUsd,
-                            entry.performancePercent
-                        ),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        color = NeonEmerald
-                    )
+                    if (outcome == null) {
+                        Text(
+                            text = if (isGreek) "σε αναμονή" else "pending",
+                            fontSize = 10.sp,
+                            color = palette.textMuted
+                        )
+                    } else {
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                text = String.format(Locale.US, "$%,.0f (%+.1f%%)", outcome.priceUsd, outcome.returnPercent),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = "${outcome.source} · ${com.example.data.ai.IsoTime.utcShort(outcome.priceTimestampMs) ?: "—"}",
+                                fontSize = 8.5.sp,
+                                color = palette.textMuted
+                            )
+                        }
+                    }
                 }
             }
 

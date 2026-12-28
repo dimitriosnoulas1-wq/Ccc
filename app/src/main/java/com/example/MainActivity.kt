@@ -168,6 +168,9 @@ fun CryptoCyclesApp(
     val etfFlowData by viewModel.etfFlowData.collectAsState()
     val stablecoinLiquidityData by viewModel.stablecoinLiquidityData.collectAsState()
     val forwardAuditLogs by viewModel.forwardAuditLogs.collectAsState()
+    val dayJournal by viewModel.dayJournal.collectAsState()
+    val backtestReport by viewModel.backtestReport.collectAsState()
+    val journalLookupDay by viewModel.journalLookupDay.collectAsState()
     val dailyCycleLogs by viewModel.dailyCycleLogs.collectAsState()
     val btcCycleReading by viewModel.btcCycleReading.collectAsState()
     val cycleDayAlertEnabled by viewModel.cycleDayAlertEnabled.collectAsState()
@@ -325,6 +328,7 @@ fun CryptoCyclesApp(
                             )
 
                             MainTab.MARKETS -> CycleHomePage(
+                                drawdownFromHighPercent = cycleCommandState.drawdownFromHighPercent,
                                 reading = btcCycleReading,
                                 derivatives = derivativesSnapshot,
                                 latestPriceUsd = if (centralizedPriceState.btcSpotPrice > 0.0) {
@@ -376,6 +380,10 @@ fun CryptoCyclesApp(
                                 cycleCommandState = cycleCommandState,
                                 stablecoinLiquidityData = stablecoinLiquidityData,
                                 forwardAuditLogs = forwardAuditLogs,
+                                dayJournal = dayJournal,
+                                backtestReport = backtestReport,
+                                journalLookupDay = journalLookupDay,
+                                onLookUpJournalDay = { viewModel.lookupJournalDay(it) },
                                 liveMovingAverages = liveMovingAverages,
                                 globalRiskSnapshot = globalRiskSnapshot,
                                 fearAndGreedScore = futuresMacroSentiment.fearAndGreedValue ?: 0,

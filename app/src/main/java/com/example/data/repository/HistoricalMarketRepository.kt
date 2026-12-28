@@ -56,6 +56,15 @@ object HistoricalMarketRepository {
         data
     }
 
+    /** Full daily history together with the name of the feed it really came from. */
+    suspend fun loadDailyWithSource(symbol: String): Pair<List<Candle>, String>? = withContext(Dispatchers.IO) {
+        if (symbol.equals("BTC", ignoreCase = true)) {
+            val btc = fetchBlockchainBtc()
+            if (!btc.isNullOrEmpty()) return@withContext btc to "blockchain.info daily market price"
+        }
+        fetchBinanceDaily(symbol)?.takeIf { it.isNotEmpty() }?.let { it to "Binance daily close" }
+    }
+
     suspend fun loadRecentDaily(symbol: String, days: Int): List<Candle>? = withContext(Dispatchers.IO) {
         val key = symbol.uppercase()
         val now = System.currentTimeMillis()
